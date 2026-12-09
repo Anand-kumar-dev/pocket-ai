@@ -1,4 +1,4 @@
-name: Build Pocket AI (Cactus + Offline APK)
+name: Build Pocket AI (Android)
 
 on:
   push:
@@ -16,11 +16,6 @@ on:
         options:
           - release
           - debug
-      build_ios_xcframework:
-        description: 'Also compile cactus-ios.xcframework on macOS runner'
-        required: false
-        default: false
-        type: boolean
       publish_release:
         description: 'Attach compiled APK and libcactus_engine.so to a GitHub Release'
         required: false
@@ -59,11 +54,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Setup Android NDK & CMake
+      - name: Verify preinstalled CMake & Android NDK
         run: |
-          SDKMANAGER=$(ls -d "$ANDROID_HOME/cmdline-tools/"*/bin/sdkmanager | sort -V | tail -1)
-          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "ndk;27.1.12297006" "cmake;3.22.1"
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y cmake
+          fi
+          cmake --version
+
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$NDK_DIR" ]; then
+            SDKMANAGER=$(ls -d "$ANDROID_HOME/cmdline-tools/"*/bin/sdkmanager | sort -V | tail -1)
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "ndk;27.1.12297006"
+            NDK_DIR="$ANDROID_HOME/ndk/27.1.12297006"
+          fi
+          echo "Using NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
 
       - name: Cache Cactus Engine source
         uses: actions/cache@v4
@@ -79,8 +86,6 @@ jobs:
 
       - name: Compile libcactus_engine.so
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
-          export PATH="$ANDROID_HOME/cmake/3.22.1/bin:$PATH"
           bash cactus-engine-src/android/build.sh
           ls -lh cactus-engine-src/android/libcactus_engine.so
 
@@ -109,11 +114,13 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Accept Android SDK licenses & ensure platform tools
+      - name: Accept preinstalled Android SDK licenses
         run: |
-          SDKMANAGER=$(ls -d "$ANDROID_HOME/cmdline-tools/"*/bin/sdkmanager | sort -V | tail -1)
-          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          SDKMANAGER=$(ls -d "$ANDROID_HOME/cmdline-tools/"*/bin/sdkmanager 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
 
       - name: Install JS dependencies
         run: npm ci
@@ -162,33 +169,6 @@ jobs:
           echo "- Variant: \`${{ steps.gradle.outputs.variant }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Cactus Engine: \`${{ env.CACTUS_ENGINE_TAG }}\` (\`arm64-v8a\`)" >> "$GITHUB_STEP_SUMMARY"
           echo "- Download via GitHub CLI: \`gh run download ${{ github.run_id }} -n pocket-ai-android-${{ steps.gradle.outputs.variant }}\`" >> "$GITHUB_STEP_SUMMARY"
-
-  cactus-ios:
-    name: Build Cactus Engine (iOS XCFramework)
-    if: ${{ github.event.inputs.build_ios_xcframework == true }}
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - name: Install CMake if missing
-        run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
-          fi
-
-      - name: Clone Cactus Engine (${{ env.CACTUS_ENGINE_TAG }})
-        run: git clone --branch "${{ env.CACTUS_ENGINE_TAG }}" --depth 1 https://github.com/cactus-compute/engine cactus-engine-src
-
-      - name: Build cactus-ios.xcframework
-        run: |
-          cd cactus-engine-src
-          BUILD_STATIC=false BUILD_XCFRAMEWORK=true bash apple/build.sh
-
-      - name: Upload iOS XCFramework artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cactus-ios-xcframework
-          path: cactus-engine-src/apple/cactus-ios.xcframework
-          retention-days: 30
 
   github-release:
     name: Publish GitHub Release Assets
