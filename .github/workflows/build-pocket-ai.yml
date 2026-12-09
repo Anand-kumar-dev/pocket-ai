@@ -1,0 +1,207 @@
+name: Build Pocket AI (Cactus + Offline APK)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      build_variant:
+        description: 'Android APK build variant (release = standalone offline APK, debug = Expo dev-client)'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      build_ios_xcframework:
+        description: 'Also compile cactus-ios.xcframework on macOS runner'
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: 'Attach compiled APK and libcactus_engine.so to a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pocket-ai-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CACTUS_ENGINE_TAG: v2.2.2
+
+jobs:
+  quality:
+    name: Typecheck, Lint & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx expo lint
+      - run: node --test tests/agent-core.test.ts
+
+  cactus-android:
+    name: Build Cactus Engine (Android arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;27.1.12297006 cmake;3.22.1'
+
+      - name: Cache Cactus Engine source
+        uses: actions/cache@v4
+        with:
+          path: cactus-engine-src
+          key: cactus-engine-${{ env.CACTUS_ENGINE_TAG }}
+
+      - name: Clone Cactus Engine (${{ env.CACTUS_ENGINE_TAG }})
+        run: |
+          if [ ! -d cactus-engine-src/.git ]; then
+            git clone --branch "${{ env.CACTUS_ENGINE_TAG }}" --depth 1 https://github.com/cactus-compute/engine cactus-engine-src
+          fi
+
+      - name: Compile libcactus_engine.so
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
+          export PATH="$ANDROID_HOME/cmake/3.22.1/bin:$PATH"
+          bash cactus-engine-src/android/build.sh
+          ls -lh cactus-engine-src/android/libcactus_engine.so
+
+      - name: Upload libcactus_engine.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cactus-android-arm64
+          path: cactus-engine-src/android/libcactus_engine.so
+          retention-days: 30
+
+  android-apk:
+    name: Build Offline Android APK
+    needs: [quality, cactus-android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Place compiled libcactus_engine.so into local Expo module
+        uses: actions/download-artifact@v4
+        with:
+          name: cactus-android-arm64
+          path: modules/cactus-native/android/src/main/jniLibs/arm64-v8a
+
+      - name: Verify native binary & run Expo prebuild (CNG)
+        run: |
+          ls -lh modules/cactus-native/android/src/main/jniLibs/arm64-v8a/libcactus_engine.so
+          npx expo prebuild --platform android --clean
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android APK
+        id: gradle
+        run: |
+          VARIANT="${{ github.event.inputs.build_variant || 'release' }}"
+          cd android
+          if [ "$VARIANT" = "debug" ]; then
+            ./gradlew assembleDebug -PreactNativeArchitectures=arm64-v8a --no-daemon
+            APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          else
+            ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon
+            APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          fi
+          cd ..
+          ls -lh "$APK_PATH"
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "variant=$VARIANT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocket-ai-android-${{ steps.gradle.outputs.variant }}
+          path: ${{ steps.gradle.outputs.apk_path }}
+          retention-days: 30
+
+      - name: Write build summary
+        run: |
+          echo "### Pocket AI Android Build Complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Variant: \`${{ steps.gradle.outputs.variant }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Cactus Engine: \`${{ env.CACTUS_ENGINE_TAG }}\` (\`arm64-v8a\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Download via GitHub CLI: \`gh run download ${{ github.run_id }} -n pocket-ai-android-${{ steps.gradle.outputs.variant }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  cactus-ios:
+    name: Build Cactus Engine (iOS XCFramework)
+    if: ${{ github.event.inputs.build_ios_xcframework == true }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Install CMake if missing
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: Clone Cactus Engine (${{ env.CACTUS_ENGINE_TAG }})
+        run: git clone --branch "${{ env.CACTUS_ENGINE_TAG }}" --depth 1 https://github.com/cactus-compute/engine cactus-engine-src
+
+      - name: Build cactus-ios.xcframework
+        run: |
+          cd cactus-engine-src
+          BUILD_STATIC=false BUILD_XCFRAMEWORK=true bash apple/build.sh
+
+      - name: Upload iOS XCFramework artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cactus-ios-xcframework
+          path: cactus-engine-src/apple/cactus-ios.xcframework
+          retention-days: 30
+
+  github-release:
+    name: Publish GitHub Release Assets
+    needs: [cactus-android, android-apk]
+    if: ${{ github.event.inputs.publish_release == true || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('pocket-ai-build-{0}', github.run_number) }}
+          name: Pocket AI Offline Build #${{ github.run_number }}
+          generate_release_notes: true
+          files: |
+            release-assets/pocket-ai-android-*/*.apk
+            release-assets/cactus-android-arm64/libcactus_engine.so

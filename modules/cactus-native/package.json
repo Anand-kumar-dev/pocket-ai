@@ -1,0 +1,7 @@
+{
+  "name": "cactus-native",
+  "version": "2.2.2",
+  "description": "Local Expo/React Native bridge for Cactus Engine v2.2.2",
+  "main": "index.ts",
+  "private": true
+}
