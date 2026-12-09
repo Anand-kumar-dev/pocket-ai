@@ -54,21 +54,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Verify preinstalled CMake & Android NDK
+      - name: Verify CMake & Android NDK 27
         run: |
           if ! command -v cmake >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y cmake
           fi
           cmake --version
 
-          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* 2>/dev/null | sort -V | tail -1 || true)
-          if [ -z "$NDK_DIR" ]; then
+          NDK_DIR="$ANDROID_HOME/ndk/27.1.12297006"
+          if [ ! -d "$NDK_DIR" ]; then
             SDKMANAGER=$(ls -d "$ANDROID_HOME/cmdline-tools/"*/bin/sdkmanager | sort -V | tail -1)
             set +o pipefail
             yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-            "$SDKMANAGER" "ndk;27.1.12297006"
-            NDK_DIR="$ANDROID_HOME/ndk/27.1.12297006"
+            for attempt in 1 2 3; do
+              "$SDKMANAGER" "ndk;27.1.12297006" && break
+              echo "sdkmanager retry $attempt failed, waiting..."
+              sleep 5
+            done
           fi
+          test -d "$NDK_DIR"
           echo "Using NDK: $NDK_DIR"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
 
@@ -76,7 +80,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: cactus-engine-src
-          key: cactus-engine-${{ env.CACTUS_ENGINE_TAG }}
+          key: cactus-engine-src-${{ env.CACTUS_ENGINE_TAG }}-v2
 
       - name: Clone Cactus Engine (${{ env.CACTUS_ENGINE_TAG }})
         run: |
@@ -86,7 +90,9 @@ jobs:
 
       - name: Compile libcactus_engine.so
         run: |
+          rm -rf cactus-engine-src/android/build
           bash cactus-engine-src/android/build.sh
+          rm -rf cactus-engine-src/android/build
           ls -lh cactus-engine-src/android/libcactus_engine.so
 
       - name: Upload libcactus_engine.so artifact
